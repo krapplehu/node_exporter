@@ -16,8 +16,12 @@
 package collector
 
 import (
+	"log/slog"
 	"os"
+	"sync"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestMemInfoNuma(t *testing.T) {
@@ -105,5 +109,59 @@ func TestMemInfoNumaStat(t *testing.T) {
 
 	if want, got := 59860526920.0, numaStat[5].value; want != got {
 		t.Errorf("want numa stat other_node %f, got %f", want, got)
+	}
+}
+
+func TestMemInfoNumaCollectorConcurrentUpdate(t *testing.T) {
+	prev := *sysPath
+	t.Cleanup(func() { *sysPath = prev })
+	*sysPath = "fixtures/sys"
+
+	c, err := NewMeminfoNumaCollector(slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const goroutines = 8
+	start := make(chan struct{})
+	errCh := make(chan error, goroutines)
+	counts := make([]int, goroutines)
+	var wg sync.WaitGroup
+	for i := range goroutines {
+		wg.Go(func() {
+			<-start
+			ch := make(chan prometheus.Metric)
+			countCh := make(chan int, 1)
+			go func() {
+				n := 0
+				for range ch {
+					n++
+				}
+				countCh <- n
+			}()
+			updateErr := func() error {
+				defer close(ch)
+				return c.Update(ch)
+			}()
+			counts[i] = <-countCh
+			if updateErr != nil {
+				errCh <- updateErr
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("unexpected Update error: %v", err)
+	}
+	for i, n := range counts {
+		if n == 0 {
+			t.Fatalf("goroutine %d collected 0 metrics", i)
+		}
+		if n != counts[0] {
+			t.Errorf("goroutine %d collected %d metrics, want %d", i, n, counts[0])
+		}
 	}
 }

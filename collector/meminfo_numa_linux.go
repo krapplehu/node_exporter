@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -43,8 +44,9 @@ type meminfoMetric struct {
 }
 
 type meminfoNumaCollector struct {
-	metricDescs map[string]*prometheus.Desc
-	logger      *slog.Logger
+	metricDescsMu sync.Mutex
+	metricDescs   map[string]*prometheus.Desc
+	logger        *slog.Logger
 }
 
 func init() {
@@ -59,20 +61,28 @@ func NewMeminfoNumaCollector(logger *slog.Logger) (Collector, error) {
 	}, nil
 }
 
+func (c *meminfoNumaCollector) getMetricDesc(metricName string) *prometheus.Desc {
+	c.metricDescsMu.Lock()
+	defer c.metricDescsMu.Unlock()
+
+	desc, ok := c.metricDescs[metricName]
+	if !ok {
+		desc = prometheus.NewDesc(
+			prometheus.BuildFQName(namespace, memInfoNumaSubsystem, metricName),
+			fmt.Sprintf("Memory information field %s.", metricName),
+			[]string{"node"}, nil)
+		c.metricDescs[metricName] = desc
+	}
+	return desc
+}
+
 func (c *meminfoNumaCollector) Update(ch chan<- prometheus.Metric) error {
 	metrics, err := getMemInfoNuma()
 	if err != nil {
 		return fmt.Errorf("couldn't get NUMA meminfo: %w", err)
 	}
 	for _, v := range metrics {
-		desc, ok := c.metricDescs[v.metricName]
-		if !ok {
-			desc = prometheus.NewDesc(
-				prometheus.BuildFQName(namespace, memInfoNumaSubsystem, v.metricName),
-				fmt.Sprintf("Memory information field %s.", v.metricName),
-				[]string{"node"}, nil)
-			c.metricDescs[v.metricName] = desc
-		}
+		desc := c.getMetricDesc(v.metricName)
 		ch <- prometheus.MustNewConstMetric(desc, v.metricType, v.value, v.numaNode)
 	}
 	return nil
